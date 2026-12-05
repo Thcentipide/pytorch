@@ -1227,6 +1227,7 @@ class MixOrderReductionTest(TestBase):
             node = mock.create_autospec(FusedMixOrderReductions, instance=True)
             node.node1, node.node2 = row, outer
             node.row_groups = row_groups
+            node.forwarded_buffers = OrderedSet()
             node.has_strict_reduction.return_value = False
             node.sub_node_can_fuse.return_value = True
             return node
@@ -2724,6 +2725,17 @@ class MixOrderReductionRowGroupsTest(TestBase):
         args = self.cat_inputs(B=B, F=F, sizes=sizes)
         (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
         self.assertEqual(len(self.kernel_outputs(kernel)), 1 if forwarded else 2)
+
+    @inductor_config.patch({"triton.mix_order_reduction_max_reads": 9})
+    def test_row_groups_forwarded_tile_not_counted_as_read(self):
+        # The pair of the row side and db reads 9 buffers; dw joins it reading
+        # only the tile, which the kernel does not load.
+        def f(parts, x, rstd, w):
+            dx, dw, _ = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
+            return dx, dw, torch.cat(parts, 1).to(w.dtype).sum(0)
+
+        (kernel,) = self.check_row_groups(f, self.cat_inputs(), 1, tol=2e-2)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     @parametrize("side", ("row", "outer"))
     def test_row_groups_join_through_other_kernel(self, side):
