@@ -2674,6 +2674,23 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         self.check_row_groups(f, self.cat_inputs(), 1, tol=2e-2)
 
+    @parametrize(
+        "shape, forwarded", (((1024, 144, 128), True), ((8192, 8, 128), False))
+    )
+    def test_row_groups_forwarded_tile_with_bias_grad(self, shape, forwarded):
+        # db pairs with the row side first, as it reads only inputs; dw, which
+        # reads only the tile, then joins as another partner of the row side,
+        # with the thresholds of a first pairing.
+        def f(parts, x, rstd, w):
+            dx, dw, _ = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
+            return dx, dw, torch.cat(parts, 1).to(w.dtype).sum(0)
+
+        B, G, F = shape
+        sizes = (G // 2 - 4, 4, G // 2 - 4, 4) if G >= 16 else (3, 1, 3, 1)
+        args = self.cat_inputs(B=B, F=F, sizes=sizes)
+        (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1 if forwarded else 2)
+
     @parametrize("side", ("row", "outer"))
     def test_row_groups_join_through_other_kernel(self, side):
         # A node may not join a formed pair if an mm outside the kernel would
