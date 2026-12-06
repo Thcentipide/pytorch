@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
+import dataclasses
 import functools
 import re
 import unittest
@@ -19,10 +20,19 @@ from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.codegen.triton import (
+    FixedTritonConfig,
+    TritonKernel,
+    TritonScheduling,
+)
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
-from torch._inductor.scheduler import BaseScheduling, MixOrderReduction, SchedulerNode
+from torch._inductor.scheduler import (
+    BaseScheduling,
+    FusedMixOrderReductions,
+    MixOrderReduction,
+    SchedulerNode,
+)
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
@@ -2077,32 +2087,40 @@ class MixOrderReductionRowGroupsTest(TestBase):
         return kernels
 
     @contextlib.contextmanager
-    def returns(self, check, value):
-        # some call of MixOrderReduction.<check> returns value, so that check
-        # decides the kernel count that check_row_groups asserts
+    def returns(self, check, value, where=None):
+        # MixOrderReduction.<check> returns value in every call whose arguments
+        # satisfy where (all calls by default), and is called so at least once
         results = []
         original = getattr(MixOrderReduction, check)
 
         def spy(*args, **kwargs):
-            results.append(original(*args, **kwargs))
-            return results[-1]
+            result = original(*args, **kwargs)
+            if where is None or where(*args, **kwargs):
+                results.append(result)
+            return result
 
         with mock.patch.object(MixOrderReduction, check, spy):
             yield
-        self.assertIn(value, results)
+        self.assertTrue(results, f"{check} was not called")
+        self.assertEqual(results, [value] * len(results))
 
     def rejected_by(self, check):
         return self.returns(check, False)
 
+    @staticmethod
+    def outer_over(numel):
+        # selects calls on reductions with numel outputs before any split
+        return lambda node: MixOrderReduction.get_numel_rnumel(node)[0] == numel
+
     def check_loads_twice(self, f, args):
-        # loads_shared_inputs_once rejects the pair, which loads an input at
-        # other elements than the row side; fused anyway, it is still correct
-        with self.rejected_by("loads_shared_inputs_once"):
+        # reads_as_row_groups rejects the pair, which reads an input at other
+        # elements than the row side; fused anyway, it is still correct
+        with self.rejected_by("reads_as_row_groups"):
             self.check_row_groups(f, args, 0)
         torch._dynamo.reset()
         metrics.reset()
         with mock.patch.object(
-            MixOrderReduction, "loads_shared_inputs_once", return_value=True
+            MixOrderReduction, "reads_as_row_groups", return_value=True
         ):
             self.check_row_groups(f, args, 1)
 
@@ -2240,7 +2258,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         with (
             V.set_choices_handler(_SplitOuterReductionChoices(C, split)),
-            self.returns("is_split_reduction", split > 1),
+            self.returns("is_split_reduction", split > 1, self.outer_over(C)),
         ):
             act, kernels = run_and_get_mix_order_kernels(
                 grads, torch.compile(group_norm)
@@ -2295,6 +2313,52 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         self.check_row_groups(f, (x, w, dy), 1)
 
+    @parametrize("layout", ("cat", "transposed", "several"))
+    def test_row_groups_outer_output_layouts(self, layout):
+        # The finish writes the outer outputs through their layouts: dw at an
+        # offset in a cat with db, dw as [F, G], or several outer reductions
+        # with different layouts.
+        def f(x, w, dy):
+            t = dy * x
+            row = (t * w).sum(-1)
+            if layout == "cat":
+                return row, torch.cat([dy.sum(0), t.sum(0)])
+            if layout == "transposed":
+                return row, t.transpose(1, 2).sum(0)
+            return row, t.sum(0), dy.sum(0).t().contiguous(), (x * x).sum(0)
+
+        (kernel,) = self.check_row_groups(f, self.norm_inputs(8192, 16, 128), 1)
+        self.assertIn("'mix_order_row_groups': 16", kernel)
+
+    def test_row_groups_two_batch_dims(self):
+        # the outer reduction runs over two batch dims, [B1, B2, G, F] rows
+        x, dy = (torch.randn(64, 128, 16, 128, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(16, 128, device=GPU_TYPE)
+
+        def f(x, w, dy):
+            t = dy * x
+            return (t * w).sum(-1), t.sum((0, 1))
+
+        (kernel,) = self.check_row_groups(f, (x, w, dy), 1)
+        self.assertIn("'mix_order_row_groups': 16", kernel)
+
+    @inductor_config.patch(split_reductions=False)
+    def test_row_groups_nested_reduction_stays_out_of_pair(self):
+        # As test_nested_reduction_does_not_join_mix_order, over 16 row groups:
+        # the amax over each row's 16-element runs is a nested reduction that
+        # mix-order codegen cannot emit, so it stays out of the pair, with the
+        # right values. sub_node_can_fuse rejects it, but so does ordinary
+        # fusion, so this checks the outcome rather than that reject.
+        def f(x, w):
+            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
+            return y.unflatten(-1, (8, 16)).abs().amax(-1), x.sum(0)
+
+        x = torch.randn(8192, 16, 128, device=GPU_TYPE)
+        w = torch.randn(16, 128, device=GPU_TYPE)
+        (kernel,) = self.check_row_groups(f, (x, w), 1)
+        self.assertEqual(metrics.generated_kernel_count, 2)
+        self.assertNotIn("triton_helpers.max2", kernel)
+
     def test_row_groups_wide_rows(self):
         self.check_row_groups(_row_groups_norm_bwd, self.norm_inputs(128, 32, 2560), 1)
 
@@ -2348,18 +2412,18 @@ class MixOrderReductionRowGroupsTest(TestBase):
     @parametrize(
         "check, mutation",
         (
-            ("loads_shared_inputs_once", None),
+            ("reads_as_row_groups", None),
             # dy's rename for a mutation later in the graph, or before the pair
             # in a custom op, must not hide the shifted load
-            ("loads_shared_inputs_once", "later"),
-            ("loads_shared_inputs_once", "custom_op_before"),
+            ("reads_as_row_groups", "later"),
+            ("reads_as_row_groups", "custom_op_before"),
             ("tiles_as_row_groups", None),
         ),
     )
     def test_row_groups_rejected_pair_adds_no_guards(self, check, mutation):
         # The row-group checks reject the pair before the size checks, which
         # guard on the dynamic batch, so another batch does not recompile.
-        if check == "loads_shared_inputs_once":
+        if check == "reads_as_row_groups":
             # the outer reduction would load dy at the previous group's elements,
             # so the kernel would load dy twice
             def f(x, dy):
@@ -2397,7 +2461,31 @@ class MixOrderReductionRowGroupsTest(TestBase):
             compiled(*dynamic_inputs(64))
         self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("check", ("loads_shared_inputs_once", "tiles_as_row_groups"))
+    def test_row_groups_rejected_side_keeps_loops(self):
+        # Checking a side of a formed pair can reorder or reindex the loops of a
+        # node that tries to join and still reject it. Make the row side's check
+        # reorder dx's loops and reject dx: the outer side's check must see dx's
+        # loops as they were.
+        sub_node_can_fuse = FusedMixOrderReductions.sub_node_can_fuse
+        sizes = []
+
+        def spy(pair, side, other, opposite):
+            if not other.is_reduction():
+                sizes.append(other.get_ranges())
+                if side is pair.node1:
+                    other.apply_new_loop_order([2, 1, 0])
+                    return False
+            return sub_node_can_fuse(pair, side, other, opposite)
+
+        with mock.patch.object(FusedMixOrderReductions, "sub_node_can_fuse", spy):
+            self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
+            )
+        # the sizes that the row and the outer side saw, in turn
+        self.assertTrue(sizes)
+        self.assertEqual(sizes, [([8192, 16, 128], [])] * len(sizes))
+
+    @parametrize("check", ("reads_as_row_groups", "tiles_as_row_groups"))
     @inductor_config.patch(split_reductions=False)
     def test_row_groups_rejected_joiner(self, check):
         # c tries to join the formed pair of a and b: m is uint8, so fusing c
@@ -2407,7 +2495,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         B, G, Fc = 8192, 48, 64
         m = torch.randint(0, 2, (B, G, Fc), device=GPU_TYPE, dtype=torch.uint8)
         randn = functools.partial(torch.randn, device=GPU_TYPE)
-        if check == "loads_shared_inputs_once":
+        if check == "reads_as_row_groups":
             # c would load dy at the previous group's elements, so dy twice; s
             # keeps b's loops over groups and columns apart, as the roll does c's
             def f(m, dy, s):
@@ -2446,7 +2534,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         f(*ref_args)
         with (
             V.set_choices_handler(_SplitOuterReductionChoices(16 * 64, 16)),
-            self.returns("is_split_reduction", True),
+            self.returns("is_split_reduction", True, self.outer_over(16 * 64)),
         ):
             self.check_row_groups(f, args, 1)
         self.assertEqual(args, ref_args, atol=1e-3, rtol=1e-3, exact_dtype=False)
@@ -2508,6 +2596,23 @@ class MixOrderReductionRowGroupsTest(TestBase):
             (kernel,) = self.check_row_groups(_row_groups_norm_bwd, args, 1)
         self.assertEqual("xmask = xindex < xnumel" in kernel, masked)
 
+    @inductor_config.patch(split_reductions=False)
+    def test_row_groups_outer_reduction_reads_outer_reduction(self):
+        # The column variance reads the column mean, so the two cannot share
+        # the outer side: the kernel would load the mean before the wrapper
+        # finishes it. They fuse with each other first, so the outer side that
+        # the check rejects holds both.
+        def f(x):
+            m = x.sum(0)
+            return x.sum(-1), m, (x - m / x.shape[0]).pow(2).sum(0)
+
+        def both_column_sums(*nodes):
+            return sum(s.is_reduction() for n in nodes for s in n.get_nodes()) == 2
+
+        x = torch.randn(4096, 16, 128, device=GPU_TYPE)
+        with self.returns("has_dependent_outer_reduction", True, both_column_sums):
+            self.check_row_groups(f, (x,), 0)
+
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer
         # reduction would load them at other elements than the row reduction.
@@ -2545,16 +2650,22 @@ class MixOrderReductionRowGroupsTest(TestBase):
         )
         self.check_loads_twice(f, (x, dy, z1, z2))
 
-    @parametrize("rows_per_output", (1, 2))
-    def test_same_order_reductions_not_row_groups(self, rows_per_output):
-        # The second reduction, which z.t() makes non-contiguous, also factors
-        # as an outer reduction over row groups of the first's rows, but it
-        # reduces along the columns of x.
+    @parametrize("second", ("contiguous", "transposed", "transposed_two_rows"))
+    def test_same_order_reductions_not_row_groups(self, second):
+        # On [131072, 128], a second reduction along rows also has the sizes of
+        # an outer reduction over 1024 row groups of the first's rows, but it
+        # reads x along rows, not as row groups. z.t() makes it non-contiguous,
+        # and a view can sum two rows per output.
+        rows = 2 if second == "transposed_two_rows" else 1
+
         def f(x, y, z):
-            return (x * y).sum(-1), (x * z.t()).view(-1, 128 * rows_per_output).sum(-1)
+            if second == "contiguous":
+                return (x * y).sum(-1), (x * z).sum(-1)
+            return (x * y).sum(-1), (x * z.t()).view(-1, 128 * rows).sum(-1)
 
         x, y = (torch.randn(131072, 128, device=GPU_TYPE) for _ in range(2))
-        z = torch.randn(128, 131072, device=GPU_TYPE)
+        z_shape = (131072, 128) if second == "contiguous" else (128, 131072)
+        z = torch.randn(z_shape, device=GPU_TYPE)
         self.check_loads_twice(f, (x, y, z))
 
     @parametrize(
@@ -2563,6 +2674,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             # 1024 outer outputs; 16-bit rows of 64 elements, 32-bit ones of 32
             ((8192, 8, 128), torch.float, True),
             ((8192, 16, 64), torch.bfloat16, True),
+            ((8192, 16, 64), torch.float16, True),
             ((8192, 32, 32), torch.float, True),
             # 512: too few, also for 32-bit rows of 32
             ((16384, 8, 64), torch.float, False),
@@ -2617,6 +2729,22 @@ class MixOrderReductionRowGroupsTest(TestBase):
     @inductor_config.patch("triton.mix_order_reduction_row_groups", False)
     def test_row_groups_disabled(self):
         self.check_row_groups(_row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0)
+
+    def test_row_groups_nvidia_only(self):
+        # tuned and tested only on NVIDIA GPUs
+        enabled = MixOrderReduction.row_groups_enabled
+        self.assertTrue(enabled(torch.device("cuda")))
+        self.assertFalse(enabled(torch.device("xpu")))
+        with mock.patch.object(torch.version, "hip", "7.0"):
+            self.assertFalse(enabled(torch.device("cuda")))
+        # MixOrderReduction.can_fuse asks it, so a pair fuses only if it agrees
+        with mock.patch.object(
+            MixOrderReduction, "row_groups_enabled", return_value=False
+        ) as gate:
+            self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0
+            )
+        gate.assert_called_with(torch.device("cuda"))
 
 
 def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=(8, 1)):
@@ -2692,6 +2820,17 @@ class ReductionRunLoadTest(TestBase):
         code = self.compile(f, self.inputs(1024, (32769, 4)), exact=True)
         self.assert_run_load(code, runs=8, run=128)
 
+    @parametrize("mode", ("one_stage", "max_autotune"))
+    def test_pipeline_configs(self, mode):
+        options = {
+            "one_stage": {"triton.mix_order_reduction_allow_multi_stages": False},
+            "max_autotune": {"max_autotune": True},
+        }[mode]
+        with inductor_config.patch(options):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
     @parametrize("loop_ordering_after_fusion", (False, True))
     def test_bf16(self, loop_ordering_after_fusion):
         f = functools.partial(_run_scaled_sums, x_view=(8, 64))
@@ -2728,6 +2867,26 @@ class ReductionRunLoadTest(TestBase):
             self.assert_gather(code, run=group_size)
         else:
             self.assert_run_load(code, runs=groups, run=group_size)
+
+    @parametrize("dtype", (torch.int8, torch.bool, torch.int16))
+    @parametrize("group_size", (8, 16))
+    def test_narrow_integer_run_size(self, dtype, group_size):
+        # Runs of 8 narrow integer or bool values were slower than the gather.
+        groups = 1024 // group_size
+        f = functools.partial(
+            _run_scaled_sums, x_view=(groups, group_size), scale_view=(groups, 1)
+        )
+        x, scale = self.inputs(1024, (32769, groups))
+        code = self.compile(f, (x, scale.to(dtype)), exact=True)
+        if group_size < 16:
+            self.assert_gather(code, run=group_size)
+        else:
+            self.assert_run_load(code, runs=groups, run=group_size)
+
+    @inductor_config.patch("triton.mix_order_reduction_run_loads", False)
+    def test_disabled_keeps_gather(self):
+        code = self.compile(_run_scaled_sums, self.inputs(1024, (32769, 8)), exact=True)
+        self.assert_gather(code, run=128)
 
     def test_int64_index(self):
         with mock.patch.object(
@@ -2766,6 +2925,19 @@ class ReductionRunLoadTest(TestBase):
         # 768 = 6 * 128 columns in a 1024 block need the reduction mask
         f = functools.partial(_run_scaled_sums, x_view=(6, 128), scale_view=(6, 1))
         code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
+        self.assert_gather(code, run=128)
+
+    def test_mismatched_run_shape_keeps_gather(self):
+        # load() keeps the gather when expand() cannot produce its shape.
+        run_index = TritonKernel._reduction_run_index
+
+        def mismatched(self, *args, **kwargs):
+            run = run_index(self, *args, **kwargs)
+            return run and dataclasses.replace(run, load_shape=(1, *run.load_shape))
+
+        with mock.patch.object(TritonKernel, "_reduction_run_index", mismatched):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_gather(code, run=128)
 
     def test_masked_scale_keeps_gather(self):

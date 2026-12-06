@@ -414,11 +414,24 @@ def _reduction_start_offset() -> sympy.Expr:
     return sympy.Integer(0)
 
 
+# Note [Reduction run loads]
+# In a persistent mix-order kernel, a load whose address is constant over runs
+# of consecutive reduction elements, e.g. scale[x, r0 // 128], reads one lane
+# per run and expands the value to the full reduction block after loading, so
+# its consumers still compute at full width, as with the gather. load() keeps
+# the original IndexingOptions for masks, dependency checks and the expanded
+# result's shape. Addresses that indexing() already broadcast (expand_str is
+# set) keep the gather.
 @dataclasses.dataclass(frozen=True)
 class ReductionRunLoad:
     index_str: str
     load_shape: Sequence[int | str]
     run_length: int
+
+    def expands_to(self, shape: Sequence[int | str]) -> bool:
+        """Whether expand() can produce ``shape``: it splits only the last dim
+        (runs * run_length, the full reduction block) into runs."""
+        return [*map(str, self.load_shape[:-1])] == [*map(str, shape[:-1])]
 
     def expand(self, value: str, shape: Sequence[int | str]) -> str:
         """Repeat each loaded run value along the last dimension."""
@@ -439,12 +452,6 @@ class IndexingOptions:
     index: sympy.Expr
     expand_shape: Sequence[int | str] | None
     reduction_axes_omitted: bool = False
-    # Note [Reduction run loads]
-    # load() attaches a compact address and shape here. The other fields
-    # describe the logical tile for dependency checks and result expansion.
-    # Addresses that indexing() already broadcast (expand_str is set) keep
-    # the gather.
-    reduction_runs: ReductionRunLoad | None = None
 
     def has_mask(self) -> bool:
         return bool(self.mask_vars)
@@ -5139,7 +5146,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
     def _mix_order_hoisted_indexing(
-        self, indexing: IndexingOptions
+        self, indexing: IndexingOptions, run_load: ReductionRunLoad | None
     ) -> IndexingOptions | None:
         """Return the indexing that loads a value once before the row loop, or None.
 
@@ -5178,11 +5185,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
         xmask = self.range_trees[0].mask_name()
         mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
-        if (
-            row_group
-            or not indexing.has_rindex()
-            or indexing.reduction_runs is not None
-        ):
+        if row_group or not indexing.has_rindex() or run_load is not None:
             # already in the loop's shape, or (a run load) its own
             return dataclasses.replace(indexing, mask_vars=mask_vars)
         # Load with a tile-shaped pointer: a [1, R0_BLOCK] value held across
@@ -5329,7 +5332,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ) -> ReductionRunLoad | None:
         """Narrow an unmasked reduction axis to one load lane per repeated address run."""
         if (
-            not self.mix_order_reduction
+            not config.triton.mix_order_reduction_run_loads
+            or not self.mix_order_reduction
             or not self.persistent_reduction
             or not self.inside_reduction
             or self.cooperative_reduction
@@ -5382,11 +5386,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ]
         if not divs:
             return None
-        run = math.gcd(*(int(e.args[1]) for e in divs))
-        # Expanding short 16-bit runs regressed B200 kernels at run length 4.
-        runs, partial_run = divmod(int(numel), run)
-        if run == 1 or partial_run or (is_16bit_float and run < 8):
+        # Runs tile the row, so run divides the row width and every divisor.
+        run = math.gcd(int(numel), *(int(e.args[1]) for e in divs))
+        # Expanding short runs of values narrower than 32 bits regressed B200
+        # kernels: runs of 4 for BF16 and FP16 values, and runs of 8 for 8-bit,
+        # bool and 16-bit integer values.
+        if is_16bit_float:
+            min_run = 8
+        elif dtype.itemsize < 4:
+            min_run = 16
+        else:
+            min_run = 2
+        if run < min_run:
             return None
+        runs = int(numel) // run
         # For d a positive multiple of run, (run*i + lane) // d == i // (d//run)
         # throughout the run. This also preserves the quotient inside ModularIndexing.
         run_id = sympy.Dummy("run_id", integer=True, nonnegative=True)
@@ -5395,7 +5408,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
-        # The run axis is the last (reduction) axis, as ReductionRunLoad.expand assumes.
+        # The run axis is the last (reduction) axis, as ReductionRunLoad.expand
+        # assumes. Like the reduction range entries, the run index depends only
+        # on the reduction axis, so it goes in self.body, which mix-order
+        # kernels emit before their row loop.
         ndim = self.triton_tensor_ndim()
         run_index = self.cse.generate(
             self.body,
@@ -5770,17 +5786,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             allow_reduction_invariant_indexing=True,
         )
 
+        run_load = None
         hoisted = None
         if isinstance(indexing, IndexingOptions):
             # See Note [Reduction run loads]
             if indexing.has_rindex() and indexing.expand_str is None:
-                indexing.reduction_runs = self._reduction_run_index(
+                run_load = self._reduction_run_index(
                     indexing.index, indexing.mask_vars, dtype=dtype
                 )
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
-            hoisted = self._mix_order_hoisted_indexing(indexing)
+            hoisted = self._mix_order_hoisted_indexing(indexing, run_load)
         # A load before the row loop keeps the in-loop masks on its result, which
         # consumers use for the masks of indirect loads and to infer block shapes.
         result_mask_vars = indexing.mask_vars
@@ -5863,7 +5880,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         append_broadcast = None
         shape: BlockShapeType = None
         expanded_shape: BlockShapeType = None
-        run_load = None
 
         if should_unwrap_unspec_arg(name):
             line = var
@@ -5912,7 +5928,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 else:
                     shape = TritonSymbols.get_block_shape(indexing.index)
                 index_str = indexing.index_str
-                if (run_load := indexing.reduction_runs) is not None:
+                if run_load is not None and run_load.expands_to(shape):
                     index_str = run_load.index_str
                     expanded_shape, shape = shape, run_load.load_shape
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
