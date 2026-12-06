@@ -332,12 +332,6 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
 # not block pointer or TMA blocks. Pairs also fuse only if the kernel loads
 # each shared input once (loads_shared_inputs_once) and the groups are large
 # enough (row_groups_profitable).
-#
-# The outer reductions may also read tiles that the row side stores (e.g.
-# dy * x_hat) at the elements stored in the same iteration, if nothing outside
-# the kernel uses them (forwarded_tiles). The store cache, keyed by buffer name,
-# serves those loads, and the kernel drops the stores. Such pairs also need
-# more row groups or outer outputs (can_forward_tiles).
 
 
 class MixOrderReduction:
@@ -350,10 +344,6 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS = 64
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
-
-    # see MixOrderReduction.can_forward_tiles
-    FORWARDING_MIN_ROW_GROUPS = 16
-    FORWARDING_MIN_OUTPUTS = 2048
 
     @staticmethod
     def _split_origins(
@@ -670,104 +660,6 @@ class MixOrderReduction:
         return ncol >= min_cols and row_groups * ncol >= cls.ROW_GROUPS_MIN_OUTPUTS
 
     @classmethod
-    def forwarded_tiles(
-        cls,
-        row_nodes: tuple[BaseSchedulerNode, ...],
-        outer_nodes: tuple[BaseSchedulerNode, ...],
-    ) -> tuple[MemoryDepMatch, ...] | None:
-        """
-        Match outer_nodes' loads of buffers that row_nodes store with those stores;
-        () if the sides are independent. None if the row side depends on the outer
-        side, the outer side depends on it only through other nodes, or a buffer
-        is not a tile: nrow * ncol elements used only by the row side and the outer
-        reductions, which read it at the stored element. row_nodes[0] must contain
-        the row reduction. See Note [Mix-order reductions over row groups].
-        """
-        row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
-        outer_ops = OrderedSet().union(*(n.get_operation_names() for n in outer_nodes))
-        if OrderedSet().union(*(n.ancestors for n in row_nodes)) & outer_ops:
-            return None
-        if not OrderedSet().union(*(n.ancestors for n in outer_nodes)) & row_ops:
-            return ()
-
-        # Deps are named as in read_writes, as reduction_loads names loads.
-        scheduler = row_nodes[0].scheduler
-        stored = OrderedSet().union(*(n.get_buffer_names() for n in row_nodes))
-        reads: list[MemoryDep] = []
-        for node in outer_nodes:
-            for dep in node.unmet_dependencies:
-                if dep.name not in stored:
-                    continue
-                # e.g. a StarDep: torch.bucketize reads its boundaries at any element
-                if not isinstance(dep, MemoryDep):
-                    return None
-                reads.append(dep)
-        if not reads:
-            return None
-        tiles = OrderedSet(dep.name for dep in reads)
-        outer_reductions = [
-            snode
-            for node in outer_nodes
-            for snode in node.get_nodes()
-            if snode.is_reduction()
-        ]
-        # Users outside the kernel (graph outputs; outer-side pointwise nodes run
-        # after it) need the tile stored, rows G apart: slower than two kernels.
-        kernel_ops = row_ops | OrderedSet(n.get_name() for n in outer_reductions)
-        nrow, ncol = cls.get_numel_rnumel(row_nodes[0])
-        if not all(
-            V.graph.sizevars.statically_known_equals(
-                V.graph.get_buffer(name).get_numel(), nrow * ncol
-            )
-            and scheduler.can_buffer_be_removed_through_fusion(name, kernel_ops)
-            for name in tiles
-        ):
-            return None
-
-        writes = {
-            dep.name: dep
-            for node in row_nodes
-            for snode in node.get_nodes()
-            for dep in snode.read_writes.writes
-            if dep.name in tiles and isinstance(dep, MemoryDep)
-        }
-        stores = {name: dep.normalize() for name, dep in writes.items()}
-        for snode in outer_reductions:
-            if not snode.used_buffer_names() & tiles:
-                continue
-            # cancels any split, as codegen does before the loads
-            loads = cls.reduction_loads(snode)
-            if loads is None or any(
-                dep.name in tiles and dep.normalize() != stores.get(dep.name)
-                for dep in loads
-            ):
-                return None
-        return tuple(MemoryDepMatch(writes[dep.name], dep) for dep in reads)
-
-    @classmethod
-    def can_forward_tiles(
-        cls,
-        row_nodes: tuple[BaseSchedulerNode, ...],
-        outer_nodes: tuple[BaseSchedulerNode, ...],
-        row_groups: int,
-    ) -> bool:
-        """
-        Whether outer_nodes read what row_nodes store only as forwarded tiles
-        (forwarded_tiles) and, if they read any, whether forwarding pays off:
-        on top of row_groups_profitable, it needs FORWARDING_MIN_ROW_GROUPS row
-        groups or FORWARDING_MIN_OUTPUTS outer outputs (G * F); 8 row groups of
-        128 elements were slower than two kernels.
-        """
-        tiles = cls.forwarded_tiles(row_nodes, outer_nodes)
-        if not tiles:
-            return tiles is not None
-        ncol = int(cls.get_numel_rnumel(row_nodes[0])[1])
-        return (
-            row_groups >= cls.FORWARDING_MIN_ROW_GROUPS
-            or row_groups * ncol >= cls.FORWARDING_MIN_OUTPUTS
-        )
-
-    @classmethod
     def _can_fuse_row_groups(
         cls,
         row_node: BaseSchedulerNode,
@@ -783,12 +675,8 @@ class MixOrderReduction:
         if row_groups is None:
             return False
         ncol = cls.get_numel_rnumel(row_node)[1]
-        # An outer side that reads only forwarded tiles has no common read, so
-        # the 16-bit floor applies.
         return (
             cls.row_groups_profitable(row_groups, int(ncol), common_reads)
-            # before the costlier checks below
-            and cls.can_forward_tiles((row_node,), (outer_node,), row_groups)
             and cls.tiles_as_row_groups(outer_node, row_groups, ncol)
             and cls.loads_shared_inputs_once((row_node,), (outer_node,))
         )
@@ -820,24 +708,20 @@ class MixOrderReduction:
         if node1.has_strict_reduction() or node2.has_strict_reduction():
             return False
 
-        # check for mix reduction orders, or for row groups below
-        mixed = cls.has_mix_reduction_orders(node1, node2)
-        row_groups_enabled = config.triton.mix_order_reduction_row_groups
-        if not (mixed or row_groups_enabled):
+        if (node1.ancestors & node2.get_operation_names()) or (
+            node2.ancestors & node1.get_operation_names()
+        ):
+            # Mix-order reductions are sibling reductions, not producer-consumer.
             return False
 
-        # Mix-order reductions are sibling reductions, not producer-consumer,
-        # except that outer reductions over row groups may read row-side tiles
-        # (can_forward_tiles).
-        dependent = bool(node1.ancestors & node2.get_operation_names()) or bool(
-            node2.ancestors & node1.get_operation_names()
-        )
-        if dependent and mixed:
+        # check for mix reduction orders, or for row groups below
+        mixed = cls.has_mix_reduction_orders(node1, node2)
+        if not (mixed or config.triton.mix_order_reduction_row_groups):
             return False
 
         # check common buffer accesses
         common_reads = MixOrderReduction.get_common_read(node1, node2)
-        if len(common_reads) == 0 and not dependent:
+        if len(common_reads) == 0:
             return False
 
         sides = cls.row_and_outer_sides(node1, node2)
@@ -5401,8 +5285,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         """Check whether node2 can join the row or outer side (node1).
 
         other_nodes holds the opposite side, which must stay independent of
-        both node1 and the joiner, except that outer reductions over row groups
-        may read forwarded tiles (MixOrderReduction.forwarded_tiles).
+        both node1 and the joiner.
         """
         if isinstance(node1, FusedMixOrderReductions):
             raise AssertionError("expected node1 to not be a FusedMixOrderReductions")
@@ -5457,23 +5340,20 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             return out.union(*(n.get_operation_names() for n in nodes))
 
         if other_nodes:
+            if (_get_ancestors((node1, node2)) & _get_operation_names(other_nodes)) or (
+                _get_ancestors(other_nodes) & _get_operation_names((node1, node2))
+            ):
+                return False
             if self.row_groups > 1:
                 row_nodes, outer_nodes = (
                     ((node1, node2), other_nodes)
                     if node1 is self.node1
                     else (other_nodes, (node1, node2))
                 )
-                # the outer side may read tiles that the row side stores
-                if MixOrderReduction.forwarded_tiles(row_nodes, outer_nodes) is None:
-                    return False
                 if not MixOrderReduction.loads_shared_inputs_once(
                     row_nodes, outer_nodes
                 ):
                     return False
-            elif (
-                _get_ancestors((node1, node2)) & _get_operation_names(other_nodes)
-            ) or (_get_ancestors(other_nodes) & _get_operation_names((node1, node2))):
-                return False
 
         if not node2.is_reduction():
             return True
@@ -12222,20 +12102,10 @@ class Scheduler:
         if node1.get_operation_names() & node2.ancestors:
             # node2 depends on node1 outputs
             backend = self.get_backend(device)
-            extra_matches = staged_matches
-            # A dependent mix-order pair reduces, in node2, tiles that node1
-            # stores, at the stored elements; only pairs over row groups do.
-            if (
-                staged_matches is None
-                and allow_mix_order_reduction
-                and config.triton.mix_order_reduction_row_groups
-                and MixOrderReduction.can_fuse(node1, node2)
-            ):
-                extra_matches = MixOrderReduction.forwarded_tiles((node1,), (node2,))
             vertical_fusion_legal = (
                 self.can_fuse_vertical(node1, node2)
-                if extra_matches is None
-                else self._can_fuse_vertical_impl(node1, node2, extra_matches)
+                if staged_matches is None
+                else self._can_fuse_vertical_impl(node1, node2, staged_matches)
             )
             if (
                 vertical_fusion_legal
